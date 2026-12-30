@@ -157,7 +157,7 @@ fn half_a_surrogate_pair_is_an_error() {
 #[test]
 fn what_other_formats_allow_is_an_error() {
     for text in "[1,]|{\"a\":1,}|01|+1|.5|1.|1e|-|NaN|'a'|\"\\x41\"|\"a\tb\"|/**/1|nul|1e999".split(&"|") {
-        test::assert_true(json::parse(&text).is_err(), text);
+        test::assert_true(json::parse(text).is_err(), text.clone());
     }
 }
 
