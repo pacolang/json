@@ -1,0 +1,737 @@
+module json;
+
+use stdlib::string;
+
+/// How many arrays and objects may be nested before `parse` gives up. The
+/// parser calls itself once per level, so this bounds the stack it uses.
+const MAX_DEPTH: i64 = 128;
+
+/// Any JSON value.
+pub enum Value {
+    Null,
+    Bool(bool),
+    /// A number written without a fraction or an exponent that fits in `i64`.
+    Int(i64),
+    /// Every other number, as the nearest `f64`.
+    Float(f64),
+    String(string),
+    Array(Vec<Value>),
+    Object(Object),
+
+    pub fn as_bool(&self) -> Option<bool> {
+        match self {
+            Value::Bool(b) => Some(*b),
+            _ => None,
+        }
+    }
+
+    pub fn as_int(&self) -> Option<i64> {
+        match self {
+            Value::Int(n) => Some(*n),
+            _ => None,
+        }
+    }
+
+    /// The number as an `f64`. An `Int` converts too, because JSON writes
+    /// `1.0` and `1` for the same number.
+    pub fn as_float(&self) -> Option<f64> {
+        match self {
+            Value::Float(x) => Some(*x),
+            Value::Int(n) => Some(*n as f64),
+            _ => None,
+        }
+    }
+
+    pub fn as_string(&self) -> Option<&string> {
+        match self {
+            Value::String(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    pub fn as_array(&self) -> Option<&Vec<Value>> {
+        match self {
+            Value::Array(items) => Some(items),
+            _ => None,
+        }
+    }
+
+    pub fn as_object(&self) -> Option<&Object> {
+        match self {
+            Value::Object(object) => Some(object),
+            _ => None,
+        }
+    }
+
+    /// The value under `key`; `None` when there is none or this is not an
+    /// object.
+    pub fn get(&self, key: &string) -> Option<&Value> {
+        match self {
+            Value::Object(object) => object.get(key),
+            _ => None,
+        }
+    }
+
+    /// The value as JSON on one line, with no spaces. JSON has no way to
+    /// write an infinite or NaN `Float`; those become `null`.
+    pub fn to_string(&self) -> string {
+        let mut out = StringBuf::new();
+        write_value(&mut out, &self, -1);
+        out.to_string()
+    }
+
+    /// `to_string` with one element per line, indented by two spaces.
+    pub fn to_pretty(&self) -> string {
+        let mut out = StringBuf::new();
+        write_value(&mut out, &self, 0);
+        out.to_string()
+    }
+
+    /// Whether both hold the same value. The order of an object's keys does
+    /// not count, and an `Int` never equals a `Float`.
+    pub fn eq(&self, other: &Value) -> bool {
+        match self {
+            Value::Null => match other {
+                Value::Null => true,
+                _ => false,
+            },
+            Value::Bool(a) => match other {
+                Value::Bool(b) => *a == *b,
+                _ => false,
+            },
+            Value::Int(a) => match other {
+                Value::Int(b) => *a == *b,
+                _ => false,
+            },
+            Value::Float(a) => match other {
+                Value::Float(b) => *a == *b,
+                _ => false,
+            },
+            Value::String(a) => match other {
+                Value::String(b) => *a == *b,
+                _ => false,
+            },
+            Value::Array(a) => match other {
+                Value::Array(b) => arrays_equal(a, b),
+                _ => false,
+            },
+            Value::Object(a) => match other {
+                Value::Object(b) => a.eq(b),
+                _ => false,
+            },
+        }
+    }
+
+    pub fn clone(&self) -> Value {
+        match self {
+            Value::Null => Value::Null,
+            Value::Bool(b) => Value::Bool(*b),
+            Value::Int(n) => Value::Int(*n),
+            Value::Float(x) => Value::Float(*x),
+            Value::String(s) => Value::String(s.clone()),
+            Value::Array(items) => {
+                let mut copy: Vec<Value> = Vec::new();
+                for item in items {
+                    copy.push(item.clone());
+                }
+                Value::Array(copy)
+            }
+            Value::Object(object) => Value::Object(object.clone()),
+        }
+    }
+}
+
+fn arrays_equal(a: &Vec<Value>, b: &Vec<Value>) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if !a[i].eq(&b[i]) {
+            return false;
+        }
+    }
+    true
+}
+
+pub struct Entry {
+    pub key: string,
+    pub value: Value,
+}
+
+/// The members of a JSON object, in the order they were written or inserted.
+pub struct Object {
+    entries: Vec<Entry>,
+    index: Map<string, i64>,
+
+    pub fn new() -> Object {
+        Object { entries: Vec::new(), index: Map::new() }
+    }
+
+    pub fn len(&self) -> i64 {
+        self.entries.len()
+    }
+
+    /// The members in order: `for entry in object.entries()`.
+    pub fn entries(&self) -> &Vec<Entry> {
+        &self.entries
+    }
+
+    pub fn get(&self, key: &string) -> Option<&Value> {
+        match self.index.get(key) {
+            Some(i) => Some(&self.entries[*i].value),
+            None => None,
+        }
+    }
+
+    /// Puts `value` under `key`. A key that is already there keeps its place
+    /// and gets the new value.
+    pub fn insert(&mut self, key: string, value: Value) {
+        let at = match self.index.get(&key) {
+            Some(i) => *i,
+            None => -1,
+        };
+        if at >= 0 {
+            self.entries[at].value = value;
+            return;
+        }
+        self.index.insert(key.clone(), self.entries.len());
+        self.entries.push(Entry { key: key, value: value });
+    }
+
+    /// Whether both have the same keys with the same values, in any order.
+    pub fn eq(&self, other: &Object) -> bool {
+        if self.len() != other.len() {
+            return false;
+        }
+        for entry in &self.entries {
+            let same = match other.get(&entry.key) {
+                Some(value) => entry.value.eq(value),
+                None => false,
+            };
+            if !same {
+                return false;
+            }
+        }
+        true
+    }
+
+    pub fn clone(&self) -> Object {
+        let mut copy = Object::new();
+        for entry in &self.entries {
+            copy.insert(entry.key.clone(), entry.value.clone());
+        }
+        copy
+    }
+}
+
+/// Where a text stops being JSON, and why.
+pub struct Error {
+    /// The line, counted from 1.
+    pub line: i64,
+    /// The character within the line, counted from 1.
+    pub column: i64,
+    pub message: string,
+
+    /// `<line>:<column>: <message>`.
+    pub fn display(&self) -> string {
+        self.line.display() + ":" + self.column.display() + ": " + self.message
+    }
+}
+
+/// Reads the one JSON value `text` holds, as RFC 8259 defines it.
+///
+/// Three texts the RFC leaves to each parser are errors: an object with the
+/// same key twice, an escape that is half of a surrogate pair, and more than
+/// 128 levels of nesting. So is a number too large for `f64`.
+pub fn parse(text: &string) -> Result<Value, Error> {
+    let mut parser = Parser { text: text.as_bytes(), pos: 0, depth: 0 };
+    parser.skip_space();
+    let value = parser.value()?;
+    parser.skip_space();
+    if parser.pos < parser.text.len() {
+        return Err(parser.unexpected("the end of the text"));
+    }
+    Ok(value)
+}
+
+struct Parser {
+    text: []u8,
+    pos: i64,
+    depth: i64,
+
+    /// The byte at the position as a character. A byte that is not ASCII
+    /// becomes some character from U+0080 to U+00FF, which no rule matches.
+    fn peek(&self) -> Option<char> {
+        if self.pos < self.text.len() {
+            Some(self.text[self.pos] as char)
+        } else {
+            None
+        }
+    }
+
+    fn at(&self, wanted: char) -> bool {
+        match self.peek() {
+            Some(c) => c == wanted,
+            None => false,
+        }
+    }
+
+    /// Steps over `wanted` when it comes next.
+    fn eat(&mut self, wanted: char) -> bool {
+        let found = self.at(wanted);
+        if found {
+            self.pos += 1;
+        }
+        found
+    }
+
+    fn skip_space(&mut self) {
+        while self.at(' ') || self.at('\n') || self.at('\r') || self.at('\t') {
+            self.pos += 1;
+        }
+    }
+
+    fn slice(&self, start: i64, end: i64) -> string {
+        match string_from_bytes(&self.text, start, end) {
+            Some(text) => text,
+            None => panic("json: a slice cuts a character"),
+        }
+    }
+
+    fn error_at(&self, pos: i64, message: string) -> Error {
+        let mut line = 1;
+        let mut column = 1;
+        for i in 0..pos {
+            let byte = self.text[i];
+            if byte == 10 {
+                line += 1;
+                column = 1;
+            } else if byte < 128 || byte >= 192 {
+                column += 1;
+            }
+        }
+        Error { line: line, column: column, message: message }
+    }
+
+    fn unexpected(&self, wanted: string) -> Error {
+        self.error_at(self.pos, "expected " + wanted + ", found " + self.found())
+    }
+
+    /// What is at the position, for an error message.
+    fn found(&self) -> string {
+        if self.pos >= self.text.len() {
+            return "the end of the text";
+        }
+        let mut end = self.pos + 1;
+        while end < self.text.len() && self.text[end] >= 128 && self.text[end] < 192 {
+            end += 1;
+        }
+        if self.text[self.pos] == 10 || self.text[self.pos] == 13 {
+            return "the end of the line";
+        }
+        if self.text[self.pos] < 32 {
+            return "a control character";
+        }
+        "`" + self.slice(self.pos, end) + "`"
+    }
+
+    /// Each level of nesting has this function and `array` or `object` on the
+    /// stack, so the three hand the rest of the work to others and stay small.
+    fn value(&mut self) -> Result<Value, Error> {
+        if self.at('[') {
+            return self.array();
+        }
+        if self.at('{') {
+            return self.object();
+        }
+        self.scalar()
+    }
+
+    fn scalar(&mut self) -> Result<Value, Error> {
+        match self.peek() {
+            Some('"') => Ok(Value::String(self.quoted()?)),
+            Some('-') => self.number(),
+            Some('0'..='9') => self.number(),
+            Some('t') => self.word("true", Value::Bool(true)),
+            Some('f') => self.word("false", Value::Bool(false)),
+            Some('n') => self.word("null", Value::Null),
+            _ => Err(self.unexpected("a value")),
+        }
+    }
+
+    fn word(&mut self, word: string, value: Value) -> Result<Value, Error> {
+        let letters = word.as_bytes();
+        for i in 0..letters.len() {
+            let at = self.pos + i;
+            if at >= self.text.len() || self.text[at] != letters[i] {
+                return Err(self.error_at(self.pos, "expected a value; did you mean `" + word + "`?"));
+            }
+        }
+        self.pos += letters.len();
+        Ok(value)
+    }
+
+    /// Steps over the bracket that opens an array or an object.
+    fn enter(&mut self) -> Result<(), Error> {
+        if self.depth == MAX_DEPTH {
+            let limit = MAX_DEPTH.display();
+            return Err(self.error_at(self.pos, "more than " + limit + " arrays and objects inside each other"));
+        }
+        self.depth += 1;
+        self.pos += 1;
+        self.skip_space();
+        Ok(())
+    }
+
+    /// Steps over the `,` after an element, if there is one, or over `close`.
+    /// Says whether another element follows.
+    fn more(&mut self, close: char, wanted: string) -> Result<bool, Error> {
+        self.skip_space();
+        if self.eat(',') {
+            self.skip_space();
+            return Ok(true);
+        }
+        if !self.eat(close) {
+            return Err(self.unexpected(wanted));
+        }
+        self.depth -= 1;
+        Ok(false)
+    }
+
+    fn array(&mut self) -> Result<Value, Error> {
+        self.enter()?;
+        let mut items: Vec<Value> = Vec::new();
+        let mut more = !self.leave_empty(']');
+        while more {
+            items.push(self.value()?);
+            more = self.more(']', "`,` or `]` after an array element")?;
+        }
+        Ok(Value::Array(items))
+    }
+
+    fn object(&mut self) -> Result<Value, Error> {
+        self.enter()?;
+        let mut object = Object::new();
+        let mut more = !self.leave_empty('}');
+        while more {
+            let key = self.key(&object)?;
+            object.insert(key, self.value()?);
+            more = self.more('}', "`,` or `}` after an object member")?;
+        }
+        Ok(Value::Object(object))
+    }
+
+    fn leave_empty(&mut self, close: char) -> bool {
+        let empty = self.eat(close);
+        if empty {
+            self.depth -= 1;
+        }
+        empty
+    }
+
+    /// Reads a key that `object` doesn't have yet, and the `:` after it.
+    fn key(&mut self, object: &Object) -> Result<string, Error> {
+        let start = self.pos;
+        if !self.at('"') {
+            return Err(self.unexpected("a key in double quotes"));
+        }
+        let key = self.quoted()?;
+        if object.index.contains_key(&key) {
+            return Err(self.error_at(start, "the key " + self.slice(start, self.pos) + " is already in this object"));
+        }
+        self.skip_space();
+        if !self.eat(':') {
+            return Err(self.unexpected("`:` after a key"));
+        }
+        self.skip_space();
+        Ok(key)
+    }
+
+    fn number(&mut self) -> Result<Value, Error> {
+        let start = self.pos;
+        self.eat('-');
+        if self.eat('0') {
+            if self.digits() > 0 {
+                return Err(self.error_at(start, "a number can't start with an extra 0"));
+            }
+        } else if self.digits() == 0 {
+            return Err(self.unexpected("a digit"));
+        }
+        let mut whole = true;
+        if self.eat('.') {
+            whole = false;
+            if self.digits() == 0 {
+                return Err(self.unexpected("a digit after `.`"));
+            }
+        }
+        if self.at('e') || self.at('E') {
+            whole = false;
+            self.pos += 1;
+            if self.at('+') || self.at('-') {
+                self.pos += 1;
+            }
+            if self.digits() == 0 {
+                return Err(self.unexpected("a digit in the exponent"));
+            }
+        }
+        let text = self.slice(start, self.pos);
+        // `-0` is a float: as an integer it would lose its sign.
+        if whole && text != "-0" {
+            match text.parse_int() {
+                Some(n) => return Ok(Value::Int(n)),
+                None => {}
+            }
+        }
+        match text.parse_float() {
+            Some(x) => {
+                if x - x == 0.0 {
+                    Ok(Value::Float(x))
+                } else {
+                    Err(self.error_at(start, "the number is too large for a 64-bit float"))
+                }
+            }
+            None => panic("json: a number that `parse_float` can't read"),
+        }
+    }
+
+    /// Steps over the digits that come next and says how many there were.
+    fn digits(&mut self) -> i64 {
+        let start = self.pos;
+        while self.pos < self.text.len() && self.text[self.pos] >= 48 && self.text[self.pos] <= 57 {
+            self.pos += 1;
+        }
+        self.pos - start
+    }
+
+    fn quoted(&mut self) -> Result<string, Error> {
+        let open = self.pos;
+        self.pos += 1;
+        let mut out = StringBuf::new();
+        let mut start = self.pos;
+        while !self.at('"') {
+            if self.pos >= self.text.len() {
+                return Err(self.error_at(open, "this string has no closing `\"`"));
+            }
+            if self.text[self.pos] < 32 {
+                let message = "a line break or control character in a string must be escaped, as `\\n` or `\\u001f`";
+                return Err(self.error_at(self.pos, message));
+            }
+            if self.at('\\') {
+                out.push_str(self.slice(start, self.pos));
+                out.push_str(self.escape()?);
+                start = self.pos;
+            } else {
+                self.pos += 1;
+            }
+        }
+        let rest = self.slice(start, self.pos);
+        self.pos += 1;
+        // Most strings have no escape, and `rest` is all of them.
+        if out.len() == 0 {
+            return Ok(rest);
+        }
+        out.push_str(rest);
+        Ok(out.to_string())
+    }
+
+    fn escape(&mut self) -> Result<string, Error> {
+        let start = self.pos;
+        self.pos += 1;
+        let c = match self.peek() {
+            Some(c) => c,
+            None => return Err(self.unexpected("an escape")),
+        };
+        self.pos += 1;
+        match c {
+            '"' => Ok("\""),
+            '\\' => Ok("\\"),
+            '/' => Ok("/"),
+            'n' => Ok("\n"),
+            'r' => Ok("\r"),
+            't' => Ok("\t"),
+            'b' => Ok(character(8)),
+            'f' => Ok(character(12)),
+            'u' => self.unicode(start),
+            _ => Err(self.error_at(start, "unknown escape; JSON has \\\" \\\\ \\/ \\b \\f \\n \\r \\t and \\uXXXX")),
+        }
+    }
+
+    /// The character of a `\uXXXX` whose digits come next, or of the two
+    /// that make a surrogate pair.
+    fn unicode(&mut self, start: i64) -> Result<string, Error> {
+        let first = self.hex4()?;
+        if first < 0xD800 || first > 0xDFFF {
+            return Ok(character(first));
+        }
+        if first <= 0xDBFF && self.eat('\\') && self.eat('u') {
+            let second = self.hex4()?;
+            if second >= 0xDC00 && second <= 0xDFFF {
+                return Ok(character(0x10000 + ((first - 0xD800) << 10) + (second - 0xDC00)));
+            }
+        }
+        Err(self.error_at(start, "this escape is half of a surrogate pair, which is not a character"))
+    }
+
+    fn hex4(&mut self) -> Result<i64, Error> {
+        let mut code: i64 = 0;
+        for _ in 0..4 {
+            let digit = match self.peek() {
+                Some(c) => hex_digit(c),
+                None => -1,
+            };
+            if digit < 0 {
+                return Err(self.unexpected("four hexadecimal digits after `\\u`"));
+            }
+            code = code * 16 + digit;
+            self.pos += 1;
+        }
+        Ok(code)
+    }
+}
+
+fn hex_digit(c: char) -> i64 {
+    let code = c as i64;
+    match c {
+        '0'..='9' => code - 48,
+        'a'..='f' => code - 87,
+        'A'..='F' => code - 55,
+        _ => -1,
+    }
+}
+
+/// The character with the code point `code`, which must not be a surrogate.
+fn character(code: i64) -> string {
+    let mut bytes: []u8 = slice_of_zeros<u8>(4);
+    let mut len = 1;
+    if code < 0x80 {
+        bytes[0] = code as u8;
+    } else if code < 0x800 {
+        bytes[0] = (0xC0 | (code >> 6)) as u8;
+        len = 2;
+    } else if code < 0x10000 {
+        bytes[0] = (0xE0 | (code >> 12)) as u8;
+        len = 3;
+    } else {
+        bytes[0] = (0xF0 | (code >> 18)) as u8;
+        len = 4;
+    }
+    for i in 1..len {
+        bytes[i] = (0x80 | ((code >> (6 * (len - 1 - i))) & 0x3F)) as u8;
+    }
+    match string_from_bytes(&bytes, 0, len) {
+        Some(text) => text,
+        None => panic("json: not a code point"),
+    }
+}
+
+fn write_string(out: &mut StringBuf, text: &string) {
+    let bytes = text.as_bytes();
+    out.push('"');
+    let mut start = 0;
+    for i in 0..bytes.len() {
+        let byte = bytes[i];
+        if byte < 32 || byte == 34 || byte == 92 {
+            push_slice(out, &bytes, start, i);
+            out.push_str(escaped(byte));
+            start = i + 1;
+        }
+    }
+    push_slice(out, &bytes, start, bytes.len());
+    out.push('"');
+}
+
+fn push_slice(out: &mut StringBuf, bytes: &[]u8, start: i64, end: i64) {
+    match string_from_bytes(bytes, start, end) {
+        Some(text) => out.push_str(text),
+        None => panic("json: a slice cuts a character"),
+    }
+}
+
+fn escaped(byte: u8) -> string {
+    match byte {
+        8 => "\\b",
+        9 => "\\t",
+        10 => "\\n",
+        12 => "\\f",
+        13 => "\\r",
+        34 => "\\\"",
+        92 => "\\\\",
+        _ => {
+            let digit = (byte % 16) as i64;
+            let last = character(if digit < 10 { 48 + digit } else { 87 + digit });
+            (if byte < 16 { "\\u000" } else { "\\u001" }) + last
+        }
+    }
+}
+
+/// Writes `value`. `level` is how many arrays and objects it is inside of,
+/// or -1 to write everything on one line.
+fn write_value(out: &mut StringBuf, value: &Value, level: i64) {
+    match value {
+        Value::Null => out.push_str("null"),
+        Value::Bool(b) => out.push_str(b.display()),
+        Value::Int(n) => out.push_str(n.display()),
+        Value::Float(x) => out.push_str(float_text(*x)),
+        Value::String(s) => write_string(out, s),
+        Value::Array(items) => write_array(out, items, level),
+        Value::Object(object) => write_object(out, object, level),
+    }
+}
+
+fn write_array(out: &mut StringBuf, items: &Vec<Value>, level: i64) {
+    let inner = if level < 0 { level } else { level + 1 };
+    out.push('[');
+    for i in 0..items.len() {
+        if i > 0 {
+            out.push(',');
+        }
+        new_line(out, inner);
+        write_value(out, &items[i], inner);
+    }
+    if !items.is_empty() {
+        new_line(out, level);
+    }
+    out.push(']');
+}
+
+fn write_object(out: &mut StringBuf, object: &Object, level: i64) {
+    let inner = if level < 0 { level } else { level + 1 };
+    out.push('{');
+    let entries = object.entries();
+    for i in 0..entries.len() {
+        if i > 0 {
+            out.push(',');
+        }
+        new_line(out, inner);
+        write_string(out, &entries[i].key);
+        out.push(':');
+        if level >= 0 {
+            out.push(' ');
+        }
+        write_value(out, &entries[i].value, inner);
+    }
+    if !entries.is_empty() {
+        new_line(out, level);
+    }
+    out.push('}');
+}
+
+fn new_line(out: &mut StringBuf, level: i64) {
+    if level < 0 {
+        return;
+    }
+    out.push('\n');
+    for _ in 0..level {
+        out.push_str("  ");
+    }
+}
+
+/// The shortest decimal that reads back as `x`, always with a `.` or an
+/// exponent so that it reads back as a float.
+fn float_text(x: f64) -> string {
+    if x - x != 0.0 {
+        return "null";
+    }
+    let text = x.display();
+    if text.contains(&".") || text.contains(&"e") { text } else { text + ".0" }
+}

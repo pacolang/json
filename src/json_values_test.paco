@@ -1,0 +1,169 @@
+use json;
+use stdlib::string;
+use stdlib::test;
+
+fn read(text: string) -> json::Value {
+    match json::parse(&text) {
+        Ok(value) => value,
+        Err(error) => panic(text + ": " + error.display()),
+    }
+}
+
+/// The error `text` gives, as `<line>:<column>: <message>`.
+fn error_of(text: string) -> string {
+    match json::parse(&text) {
+        Ok(_) => "no error",
+        Err(error) => error.display(),
+    }
+}
+
+/// Writes `text` back on one line.
+fn rewritten(text: string) -> string {
+    read(text).to_string()
+}
+
+fn check_error(text: string, expected: string) {
+    test::assert_eq(error_of(text), expected);
+}
+
+fn nested(levels: i64) -> string {
+    let mut out = StringBuf::new();
+    for _ in 0..levels {
+        out.push('[');
+    }
+    for _ in 0..levels {
+        out.push(']');
+    }
+    out.to_string()
+}
+
+#[test]
+fn each_kind_of_value_is_read() {
+    let value = read(" {\"a\": [null, true, false, -12, 1.5, \"x\"], \"b\": {}} ");
+    let items = value.get(&"a").unwrap().as_array().unwrap();
+    test::assert_eq(items.len(), 6);
+    test::assert_eq(items[1].as_bool().unwrap(), true);
+    test::assert_eq(items[2].as_bool().unwrap(), false);
+    test::assert_eq(items[3].as_int().unwrap(), -12);
+    test::assert_eq(items[4].as_float().unwrap(), 1.5);
+    test::assert_eq(items[5].as_string().unwrap().clone(), "x");
+    test::assert_eq(value.get(&"b").unwrap().as_object().unwrap().len(), 0);
+    test::assert_true(value.get(&"c").is_none());
+    test::assert_true(items[0].as_int().is_none());
+}
+
+#[test]
+fn a_whole_number_is_an_int_when_it_fits() {
+    test::assert_eq(rewritten("[9223372036854775807, -9223372036854775808]"), "[9223372036854775807,-9223372036854775808]");
+    test::assert_eq(rewritten("[9223372036854775808, 1.0, 1e2, -0]"), "[9223372036854776000.0,1.0,100.0,-0.0]");
+    test::assert_eq(read("7").as_float().unwrap(), 7.0);
+}
+
+#[test]
+fn escapes_become_characters() {
+    let text = "\"\\\" \\\\ \\/ \\n \\u00e9 \\u6F22 \\ud83d\\ude00\"";
+    test::assert_eq(read(text).as_string().unwrap().clone(), "\" \\ / \n é 漢 😀");
+}
+
+#[test]
+fn written_strings_escape_what_they_must() {
+    test::assert_eq(rewritten("\"\\\"\\\\\\/\\b\\f\\n\\r\\t\\u0001\\u001f\ é\""), "\"\\\"\\\\/\\b\\f\\n\\r\\t\\u0001\\u001f é\"");
+}
+
+#[test]
+fn objects_keep_their_order() {
+    test::assert_eq(rewritten("{\"z\":1,\"a\":2,\"m\":3}"), "{\"z\":1,\"a\":2,\"m\":3}");
+    let mut object = json::Object::new();
+    object.insert("z", json::Value::Int(1));
+    object.insert("a", json::Value::Null);
+    object.insert("z", json::Value::Bool(true));
+    test::assert_eq(object.len(), 2);
+    test::assert_eq(json::Value::Object(object).to_string(), "{\"z\":true,\"a\":null}");
+}
+
+#[test]
+fn entries_can_be_walked() {
+    let value = read("{\"a\":1,\"b\":2}");
+    let mut names = "";
+    let mut total = 0;
+    let object = value.as_object().unwrap();
+    for entry in object.entries() {
+        names = names + entry.key;
+        total += entry.value.as_int().unwrap();
+    }
+    test::assert_eq(names, "ab");
+    test::assert_eq(total, 3);
+}
+
+#[test]
+fn equality_ignores_the_order_of_keys_only() {
+    test::assert_true(read("{\"a\":1,\"b\":[2]}") == read("{\"b\":[2],\"a\":1}"));
+    test::assert_false(read("[1,2]") == read("[2,1]"));
+    test::assert_false(read("1") == read("1.0"));
+    test::assert_false(read("{\"a\":1}") == read("{\"b\":1}"));
+}
+
+#[test]
+fn what_was_read_is_written_as_the_same_value() {
+    let text = "{\"severity\":\"error\",\"span\":{\"line\":3,\"column\":12},\"fixes\":[{\"text\":\"*x\\n\"},[]],\"score\":0.1}";
+    let value = read(text.clone());
+    test::assert_eq(value.to_string(), text);
+    test::assert_true(read(value.to_pretty()) == value);
+    test::assert_true(value.clone() == value);
+}
+
+#[test]
+fn pretty_text_has_one_element_per_line() {
+    let expected = "{\n  \"a\": [\n    1,\n    {}\n  ],\n  \"b\": []\n}";
+    test::assert_eq(read("{\"a\":[1,{}],\"b\":[]}").to_pretty(), expected);
+}
+
+#[test]
+fn a_float_json_cannot_write_is_null() {
+    let zero = 0.0;
+    test::assert_eq(json::Value::Float(1.0 / zero).to_string(), "null");
+}
+
+#[test]
+fn errors_say_where_and_why() {
+    check_error("", "1:1: expected a value, found the end of the text");
+    check_error("[1,\n  2 3]", "2:5: expected `,` or `]` after an array element, found `3`");
+    check_error("[\"é\", x]", "1:7: expected a value, found `x`");
+    check_error("{\"a\" 1}", "1:6: expected `:` after a key, found `1`");
+    check_error("{a: 1}", "1:2: expected a key in double quotes, found `a`");
+    check_error("[tru]", "1:2: expected a value; did you mean `true`?");
+    check_error("\"abc", "1:1: this string has no closing `\"`");
+}
+
+#[test]
+fn text_after_the_value_is_an_error() {
+    check_error("{} x", "1:4: expected the end of the text, found `x`");
+    check_error("1 2", "1:3: expected the end of the text, found `2`");
+}
+
+#[test]
+fn a_repeated_key_is_an_error() {
+    check_error("{\"a\":1,\n \"\\u0061\":2}", "2:2: the key \"\\u0061\" is already in this object");
+}
+
+#[test]
+fn half_a_surrogate_pair_is_an_error() {
+    let message = "this escape is half of a surrogate pair, which is not a character";
+    check_error("\"\\ud800\"", "1:2: " + message);
+    check_error("\"\\ud800\\u0041\"", "1:2: " + message);
+    check_error("\"\\udc00\"", "1:2: " + message);
+}
+
+#[test]
+fn what_other_formats_allow_is_an_error() {
+    for text in "[1,]|{\"a\":1,}|01|+1|.5|1.|1e|-|NaN|'a'|\"\\x41\"|\"a\tb\"|/**/1|nul|1e999".split(&"|") {
+        test::assert_true(json::parse(&text).is_err(), text);
+    }
+}
+
+#[test]
+fn nesting_has_a_limit() {
+    test::assert_true(json::parse(&nested(128)).is_ok());
+    check_error(nested(129), "1:129: more than 128 arrays and objects inside each other");
+    test::assert_true(json::parse(&nested(100000)).is_err());
+}
