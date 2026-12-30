@@ -244,7 +244,7 @@ pub struct Error {
 /// same key twice, an escape that is half of a surrogate pair, and more than
 /// 128 levels of nesting. So is a number too large for `f64`.
 pub fn parse(text: &string) -> Result<Value, Error> {
-    let mut parser = Parser { text: text.as_bytes(), pos: 0, depth: 0 };
+    let mut parser = Parser { text: text.to_bytes(), pos: 0, depth: 0 };
     parser.skip_space();
     let value = parser.value()?;
     parser.skip_space();
@@ -631,12 +631,12 @@ fn write_string(out: &mut StringBuf, text: &string) {
     for i in 0..bytes.len() {
         let byte = bytes[i];
         if byte < 32 || byte == 34 || byte == 92 {
-            push_slice(out, &bytes, start, i);
+            push_slice(out, bytes, start, i);
             out.push_str(escaped(byte));
             start = i + 1;
         }
     }
-    push_slice(out, &bytes, start, bytes.len());
+    push_slice(out, bytes, start, bytes.len());
     out.push('"');
 }
 
